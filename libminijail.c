@@ -2144,180 +2144,135 @@ done:
 	return ret;
 }
 
-// Cleans |path| in-place by resolving . and .. components.
-// Ensures it does not go back past |limit|.
-static void clean_path_limit(char *path, const char *limit)
+// Pops the last component off |path| (of length |*len|), without going
+// back past |limit|. Returns false if already at |limit|.
+static bool pop_path_component(char *path, size_t *len, size_t limit)
 {
-	char *src = path;
-	char *dst = path;
-
-	// Preserve leading slash.
-	if (*src == '/') {
-		*dst++ = *src++;
-	}
-
-	while (*src) {
-		// Skip consecutive slashes.
-		if (*src == '/') {
-			src++;
-			continue;
-		}
-
-		// Check for "." component.
-		if (src[0] == '.') {
-			if (src[1] == '\0') {
-				src += 1; // Skip "." at the end of the path.
-				continue;
-			}
-			if (src[1] == '/') {
-				src += 2; // Skip "./".
-				continue;
-			}
-		}
-
-		// Check for ".." component.
-		if (src[0] == '.' && src[1] == '.') {
-			bool is_double_dot = false;
-			size_t skip_len = 0;
-
-			if (src[2] == '\0') {
-				is_double_dot = true;
-				skip_len =
-				    2; // Skip ".." at the end of the path.
-			} else if (src[2] == '/') {
-				is_double_dot = true;
-				skip_len = 3; // Skip "../".
-			}
-
-			if (is_double_dot) {
-				src += skip_len;
-				// Pop the last component from dst, but do not
-				// go back past limit.
-				if (dst > limit) {
-					dst--; // Move past the trailing slash
-					       // of the last component.
-					// Move back until we hit the slash
-					// before the last component.
-					while (dst > limit &&
-					       *(dst - 1) != '/') {
-						dst--;
-					}
-				}
-				continue;
-			}
-		}
-
-		// Copy the current component.
-		while (*src && *src != '/') {
-			*dst++ = *src++;
-		}
-		// Copy the trailing slash of the component.
-		if (*src == '/') {
-			*dst++ = *src++;
-		}
-	}
-
-	// Remove trailing slash if it's not the root directory.
-	if (dst > path + 1 && *(dst - 1) == '/') {
-		dst--;
-	}
-	*dst = '\0';
+	if (*len <= limit)
+		return false;
+	while (*len > limit && path[*len - 1] != '/')
+		(*len)--;
+	if (*len > limit)
+		(*len)--;
+	path[*len] = '\0';
+	return true;
 }
 
-// Resolves symlinks in |path| safely, ensuring they do not escape |chrootdir|.
-// |path| must be dynamically allocated (will be freed and updated if resolved).
+// Resolves symlinks in |*path| under |chrootdir| one component at a time,
+// following trusted symlinks as if |chrootdir| were "/", so that no component,
+// intermediate or final, can escape |chrootdir|.
+// |*path| must be dynamically allocated (will be freed and updated).
 // Returns 0 on success, or negative error code.
 static int resolve_mount_destination(const char *chrootdir, char **path)
 {
 	int symlink_loop_limit = 8;
+	bool untrusted_dir = false;
+	uid_t trusted_uid = geteuid();
 	struct stat st;
+	char resolved[PATH_MAX];
+	char rest[PATH_MAX];
 	char link_target[PATH_MAX];
-	ssize_t target_len;
-	char *current_path = *path;
-	size_t chroot_len = chrootdir ? strlen(chrootdir) : 0;
+	size_t root_len = chrootdir ? strlen(chrootdir) : 0;
+	size_t path_len = strlen(*path);
+	size_t len;
+	char *p;
 
-	while (symlink_loop_limit--) {
-		if (lstat(current_path, &st) < 0) {
-			if (errno == ENOENT) {
-				break;
-			}
-			return -errno;
+	while (root_len > 0 && chrootdir[root_len - 1] == '/')
+		root_len--;
+	if (path_len < root_len ||
+	    (root_len > 0 &&
+	     (strncmp(*path, chrootdir, root_len) != 0 ||
+	      ((*path)[root_len] != '\0' && (*path)[root_len] != '/'))))
+		return -EINVAL;
+	if (root_len >= sizeof(resolved) || path_len - root_len >= sizeof(rest))
+		return -ENAMETOOLONG;
+	memcpy(resolved, *path, root_len);
+	len = root_len;
+	resolved[len] = '\0';
+	memcpy(rest, *path + root_len, path_len - root_len + 1);
+
+	p = rest;
+	while (*p) {
+		if (*p == '/') {
+			p++;
+			continue;
+		}
+		char *end = strchrnul(p, '/');
+		size_t comp_len = end - p;
+
+		if (comp_len == 1 && p[0] == '.') {
+			p = end;
+			continue;
+		}
+		if (comp_len == 2 && p[0] == '.' && p[1] == '.') {
+			if (!pop_path_component(resolved, &len, root_len))
+				return -EACCES;
+			p = end;
+			continue;
 		}
 
+		if (len + 1 + comp_len >= sizeof(resolved))
+			return -ENAMETOOLONG;
+		resolved[len++] = '/';
+		memcpy(resolved + len, p, comp_len);
+		len += comp_len;
+		resolved[len] = '\0';
+		p = end;
+
+		if (lstat(resolved, &st) < 0) {
+			if (errno != ENOENT)
+				return -errno;
+			continue;
+		}
+		bool is_trusted_owner =
+		    (st.st_uid == 0 || st.st_uid == trusted_uid);
 		if (!S_ISLNK(st.st_mode)) {
-			break;
+			if (!is_trusted_owner)
+				untrusted_dir = true;
+			continue;
 		}
 
-		target_len = readlink(current_path, link_target,
-				      sizeof(link_target) - 1);
-		if (target_len < 0) {
+		// Refuse to follow symlinks owned by untrusted users or inside
+		// untrusted directories.
+		if (untrusted_dir || !is_trusted_owner)
+			return -EACCES;
+
+		if (symlink_loop_limit-- <= 0)
+			return -ELOOP;
+		ssize_t target_len =
+		    readlink(resolved, link_target, sizeof(link_target));
+		if (target_len < 0)
 			return -errno;
-		}
+		if ((size_t)target_len >= sizeof(link_target))
+			return -ENAMETOOLONG;
 		link_target[target_len] = '\0';
 
-		char *next_path = NULL;
-		if (link_target[0] == '/') {
-			if (asprintf(&next_path, "%s%s", chrootdir ?: "",
-				     link_target) < 0) {
-				return -ENOMEM;
-			}
-		} else {
-			char *dir = strdup(current_path);
-			if (!dir) {
-				return -ENOMEM;
-			}
-			char *parent = ".";
-			char *last_slash = strrchr(dir, '/');
-			if (last_slash) {
-				if (last_slash == dir) {
-					parent = "/";
-				} else {
-					*last_slash = '\0';
-					parent = dir;
-				}
-			}
-			if (asprintf(&next_path, "%s/%s", parent, link_target) <
-			    0) {
-				free(dir);
-				return -ENOMEM;
-			}
-			free(dir);
-		}
-
-		// Calculate limit offset for next_path.
-		size_t limit_offset = 1;
-		if (chroot_len > 0) {
-			limit_offset = chroot_len;
-			if (next_path[limit_offset] == '/') {
-				limit_offset++;
-			}
-		}
-
-		clean_path_limit(next_path, next_path + limit_offset);
-
-		// Verify it didn't escape (should start with chrootdir if set).
-		if (chroot_len > 0) {
-			size_t check_len = chroot_len;
-			if (chrootdir[chroot_len - 1] == '/') {
-				check_len--;
-			}
-			if (strncmp(next_path, chrootdir, check_len) != 0 ||
-			    (next_path[check_len] != '\0' &&
-			     next_path[check_len] != '/')) {
-				free(next_path);
-				return -EACCES;
-			}
-		}
-
-		free(current_path);
-		current_path = next_path;
-		*path = current_path;
+		// Replace the symlink component with its target and keep
+		// resolving from the symlink's parent, or from |chrootdir| if
+		// the target is absolute.
+		size_t rem_len = strlen(p);
+		if ((size_t)target_len + rem_len >= sizeof(rest))
+			return -ENAMETOOLONG;
+		memmove(rest + target_len, p, rem_len + 1);
+		memcpy(rest, link_target, (size_t)target_len);
+		p = rest;
+		if (rest[0] == '/')
+			len = root_len;
+		else
+			pop_path_component(resolved, &len, root_len);
+		resolved[len] = '\0';
 	}
 
-	if (symlink_loop_limit < 0) {
-		return -ELOOP;
+	if (len == 0) {
+		resolved[0] = '/';
+		resolved[1] = '\0';
 	}
 
+	char *new_path = strdup(resolved);
+	if (!new_path)
+		return -ENOMEM;
+	free(*path);
+	*path = new_path;
 	return 0;
 }
 
@@ -2337,12 +2292,14 @@ static int mount_one(const struct minijail *j, struct mountpoint *m,
 	bool has_bind_flag = mount_has_bind_flag(m);
 	bool has_remount_flag = !!(m->flags & MS_REMOUNT);
 	unsigned long original_mnt_flags = 0;
+	const char *root = j->chrootdir;
 
 	/* We assume |dest| has a leading "/". */
 	if (dev_path && strncmp("/dev/", m->dest, 5) == 0) {
 		/*
 		 * Since the temp path is rooted at /dev, skip that dest part.
 		 */
+		root = dev_path;
 		if (asprintf(&dest, "%s%s", dev_path, m->dest + 4) < 0)
 			return -ENOMEM;
 	} else {
@@ -2350,7 +2307,7 @@ static int mount_one(const struct minijail *j, struct mountpoint *m,
 			return -ENOMEM;
 	}
 
-	ret = resolve_mount_destination(j->chrootdir, &dest);
+	ret = resolve_mount_destination(root, &dest);
 	if (ret) {
 		warn("cannot resolve mount target '%s'", dest);
 		goto error;

@@ -383,6 +383,38 @@ int write_pid_to_path(pid_t pid, const char *path)
 	return 0;
 }
 
+static int mkdir_one(const char *dir, mode_t mode, bool allow_root_symlink)
+{
+	if (mkdir(dir, mode) == 0)
+		return 0;
+	if (errno != EEXIST) {
+		int rc = errno;
+		pwarn("mkdir(%s, 0%o) failed", dir, mode);
+		return -rc;
+	}
+	struct stat st;
+	if (lstat(dir, &st) < 0)
+		return -errno;
+	if (S_ISLNK(st.st_mode)) {
+		/*
+		 * Permit root-owned ancestor directory symlinks (e.g.
+		 * /var/run -> /run) above the chroot/mount root, but reject
+		 * untrusted symlinks and final-component symlinks.
+		 */
+		if (!allow_root_symlink || st.st_uid != 0) {
+			warn("refusing to follow symlink '%s'", dir);
+			return -ELOOP;
+		}
+		if (stat(dir, &st) < 0)
+			return -errno;
+	}
+	if (!S_ISDIR(st.st_mode)) {
+		warn("'%s' is not a directory", dir);
+		return -ENOTDIR;
+	}
+	return 0;
+}
+
 /*
  * Create the |path| directory and its parents (if need be) with |mode|.
  * If not |isdir|, then |path| is actually a file, so the last component
@@ -390,7 +422,7 @@ int write_pid_to_path(pid_t pid, const char *path)
  */
 int mkdir_p(const char *path, mode_t mode, bool isdir)
 {
-	int rc;
+	int rc = 0;
 	char *dir = strdup(path);
 	if (!dir) {
 		rc = errno;
@@ -402,11 +434,10 @@ int mkdir_p(const char *path, mode_t mode, bool isdir)
 	char *p = strchr(dir + 1, '/');
 	while (p) {
 		*p = '\0';
-		if (mkdir(dir, mode) && errno != EEXIST) {
-			rc = errno;
-			pwarn("mkdir(%s, 0%o) failed", dir, mode);
+		rc = mkdir_one(dir, mode, true);
+		if (rc) {
 			free(dir);
-			return -rc;
+			return rc;
 		}
 		*p = '/';
 		p = strchr(p + 1, '/');
@@ -416,13 +447,10 @@ int mkdir_p(const char *path, mode_t mode, bool isdir)
 	 * Create the last directory.  We still check EEXIST here in case
 	 * of trailing slashes.
 	 */
+	if (isdir)
+		rc = mkdir_one(dir, mode, false);
 	free(dir);
-	if (isdir && mkdir(path, mode) && errno != EEXIST) {
-		rc = errno;
-		pwarn("mkdir(%s, 0%o) failed", path, mode);
-		return -rc;
-	}
-	return 0;
+	return rc;
 }
 
 /*
@@ -455,14 +483,12 @@ int setup_mount_destination(const char *source, const char *dest, uid_t uid,
 	struct stat st_buf;
 	bool domkdir;
 
-	/*
-	 * Use lstat so an untrusted symlink at |dest| is treated as
-	 * "exists" and we fall straight through to mount() instead of
-	 * creating/chowning the symlink target as root.
-	 */
 	rc = lstat(dest, &st_buf);
-	if (rc == 0) /* destination exists */
-		return 0;
+	if (rc == 0) {
+		if (S_ISLNK(st_buf.st_mode))
+			return -ELOOP;
+		return mkdir_p(dest, 0755, false);
+	}
 
 	/*
 	 * Try to create the destination.
@@ -534,10 +560,16 @@ int setup_mount_destination(const char *source, const char *dest, uid_t uid,
 			pwarn("open(%s) failed", dest);
 			return -rc;
 		}
+		if (fchown(fd, uid, gid)) {
+			rc = errno;
+			pwarn("fchown(%s, %u, %u) failed", dest, uid, gid);
+			return -rc;
+		}
+		return 0;
 	}
 	if (lchown(dest, uid, gid)) {
 		rc = errno;
-		pwarn("chown(%s, %u, %u) failed", dest, uid, gid);
+		pwarn("lchown(%s, %u, %u) failed", dest, uid, gid);
 		return -rc;
 	}
 	return 0;

@@ -1428,20 +1428,30 @@ TEST_F(NamespaceTest, test_bind_mount_symlink_dest) {
 
   TemporaryDir chroot_dir;
   ASSERT_TRUE(chroot_dir.is_valid());
+  TemporaryFile src_file;
+  ASSERT_TRUE(src_file.is_valid());
 
-  std::string chroot_etc = chroot_dir.path + "/etc";
+  std::string cwd;
+  if (!is_android()) {
+    char* cwd_buf = getcwd(NULL, 0);
+    ASSERT_NE(cwd_buf, nullptr);
+    cwd = std::string(cwd_buf) + "/";
+    free(cwd_buf);
+  }
+  std::string chroot_path = cwd + chroot_dir.path;
+  std::string src_path = cwd + src_file.path;
+
+  std::string chroot_etc = chroot_path + "/etc";
   ASSERT_EQ(mkdir(chroot_etc.c_str(), 0755), 0);
 
   std::string symlink_path = chroot_etc + "/resolv.conf";
   ASSERT_EQ(symlink("../run/shill/resolv.conf", symlink_path.c_str()), 0);
 
-  std::string chroot_run = chroot_dir.path + "/run";
+  std::string chroot_run = chroot_path + "/run";
   ASSERT_EQ(mkdir(chroot_run.c_str(), 0755), 0);
 
-  TemporaryFile src_file;
-  ASSERT_TRUE(src_file.is_valid());
   const char test_content[] = "nameserver 8.8.8.8\n";
-  int fd = open(src_file.path.c_str(), O_WRONLY | O_CLOEXEC);
+  int fd = open(src_path.c_str(), O_WRONLY | O_CLOEXEC);
   ASSERT_GE(fd, 0);
   ASSERT_EQ(write(fd, test_content, strlen(test_content)),
             (ssize_t)strlen(test_content));
@@ -1451,20 +1461,20 @@ TEST_F(NamespaceTest, test_bind_mount_symlink_dest) {
   std::string gidmap = "0 " + std::to_string(getgid()) + " 1";
 
   ScopedMinijail j(minijail_new());
-  set_preload_path(j.get());
-
+  minijail_namespace_pids(j.get());
+  minijail_run_as_init(j.get());
   minijail_namespace_user(j.get());
   minijail_namespace_vfs(j.get());
   minijail_uidmap(j.get(), uidmap.c_str());
   minijail_gidmap(j.get(), gidmap.c_str());
   minijail_namespace_user_disable_setgroups(j.get());
 
-  minijail_enter_chroot(j.get(), chroot_dir.path.c_str());
+  minijail_enter_chroot(j.get(), chroot_path.c_str());
 
-  ASSERT_EQ(
-      minijail_bind(j.get(), src_file.path.c_str(), "/etc/resolv.conf", 0),
-      0);
+  ASSERT_EQ(minijail_bind(j.get(), src_path.c_str(), "/etc/resolv.conf", 0), 0);
 
+  // There is no /bin/true inside the empty chroot, so minijail_wait() returns
+  // MINIJAIL_ERR_NO_COMMAND after mount setup succeeds.
   char* const argv[] = {const_cast<char*>("/bin/true"), nullptr};
   pid_t pid;
   int mj_run_ret = minijail_run_pid_pipes_no_preload(
@@ -1472,7 +1482,7 @@ TEST_F(NamespaceTest, test_bind_mount_symlink_dest) {
   ASSERT_EQ(mj_run_ret, 0);
 
   int status = minijail_wait(j.get());
-  EXPECT_EQ(status, 0);
+  EXPECT_EQ(status, MINIJAIL_ERR_NO_COMMAND);
 
   std::string expected_target_path = chroot_run + "/shill/resolv.conf";
   struct stat st;
@@ -1481,6 +1491,134 @@ TEST_F(NamespaceTest, test_bind_mount_symlink_dest) {
 
   EXPECT_EQ(unlink(expected_target_path.c_str()), 0);
   EXPECT_EQ(rmdir((chroot_run + "/shill").c_str()), 0);
+  EXPECT_EQ(unlink(symlink_path.c_str()), 0);
+}
+
+// An intermediate symlink in the mount destination must not let the mount
+// target be created outside the chroot.
+TEST_F(NamespaceTest, test_bind_mount_intermediate_symlink_dest) {
+  if (!userns_supported_ || running_with_asan())
+    GTEST_SKIP();
+
+  TemporaryDir chroot_dir;
+  ASSERT_TRUE(chroot_dir.is_valid());
+  TemporaryDir outside_dir;
+  ASSERT_TRUE(outside_dir.is_valid());
+  TemporaryFile src_file;
+  ASSERT_TRUE(src_file.is_valid());
+
+  std::string cwd;
+  if (!is_android()) {
+    char* cwd_buf = getcwd(NULL, 0);
+    ASSERT_NE(cwd_buf, nullptr);
+    cwd = std::string(cwd_buf) + "/";
+    free(cwd_buf);
+  }
+  std::string chroot_path = cwd + chroot_dir.path;
+  std::string outside_path = cwd + outside_dir.path;
+  std::string src_path = cwd + src_file.path;
+
+  std::string chroot_run = chroot_path + "/run";
+  ASSERT_EQ(mkdir(chroot_run.c_str(), 0755), 0);
+  ASSERT_EQ(symlink(outside_path.c_str(), (chroot_run + "/foo").c_str()), 0);
+  ASSERT_EQ(symlink(("../../.." + outside_path).c_str(),
+                    (chroot_run + "/bar").c_str()),
+            0);
+  ASSERT_EQ(symlink("loop_b", (chroot_run + "/loop_a").c_str()), 0);
+  ASSERT_EQ(symlink("loop_a", (chroot_run + "/loop_b").c_str()), 0);
+
+  std::string uidmap = "0 " + std::to_string(getuid()) + " 1";
+  std::string gidmap = "0 " + std::to_string(getgid()) + " 1";
+
+  // 1. Absolute intermediate symlink is resolved relative to chroot_path.
+  {
+    ScopedMinijail j(minijail_new());
+    minijail_namespace_pids(j.get());
+    minijail_run_as_init(j.get());
+    minijail_namespace_user(j.get());
+    minijail_namespace_vfs(j.get());
+    minijail_uidmap(j.get(), uidmap.c_str());
+    minijail_gidmap(j.get(), gidmap.c_str());
+    minijail_namespace_user_disable_setgroups(j.get());
+    minijail_enter_chroot(j.get(), chroot_path.c_str());
+    ASSERT_EQ(minijail_bind(j.get(), src_path.c_str(), "/run/foo/escape", 0),
+              0);
+
+    char* const argv[] = {const_cast<char*>("/bin/true"), nullptr};
+    pid_t pid;
+    ASSERT_EQ(minijail_run_pid_pipes_no_preload(j.get(), argv[0], argv, &pid,
+                                                nullptr, nullptr, nullptr),
+              0);
+    EXPECT_EQ(minijail_wait(j.get()), MINIJAIL_ERR_NO_COMMAND);
+
+    struct stat st;
+    std::string escaped_path = outside_path + "/escape";
+    EXPECT_NE(lstat(escaped_path.c_str(), &st), 0);
+    unlink(escaped_path.c_str());
+
+    std::string contained_path = chroot_path + outside_path + "/escape";
+    EXPECT_EQ(lstat(contained_path.c_str(), &st), 0);
+    EXPECT_TRUE(S_ISREG(st.st_mode));
+
+    unlink(contained_path.c_str());
+    std::string dir = chroot_path + outside_path;
+    while (dir.size() > chroot_path.size() && rmdir(dir.c_str()) == 0)
+      dir.resize(dir.rfind('/'));
+  }
+
+  // 2. Relative intermediate symlink attempting to climb above chroot_path is
+  // rejected with MINIJAIL_ERR_MOUNT.
+  {
+    ScopedMinijail j(minijail_new());
+    minijail_namespace_pids(j.get());
+    minijail_run_as_init(j.get());
+    minijail_namespace_user(j.get());
+    minijail_namespace_vfs(j.get());
+    minijail_uidmap(j.get(), uidmap.c_str());
+    minijail_gidmap(j.get(), gidmap.c_str());
+    minijail_namespace_user_disable_setgroups(j.get());
+    minijail_enter_chroot(j.get(), chroot_path.c_str());
+    ASSERT_EQ(minijail_bind(j.get(), src_path.c_str(), "/run/bar/escape", 0),
+              0);
+
+    char* const argv[] = {const_cast<char*>("/bin/true"), nullptr};
+    pid_t pid;
+    ASSERT_EQ(minijail_run_pid_pipes_no_preload(j.get(), argv[0], argv, &pid,
+                                                nullptr, nullptr, nullptr),
+              0);
+    EXPECT_EQ(minijail_wait(j.get()), MINIJAIL_ERR_MOUNT);
+
+    struct stat st;
+    std::string escaped_path = outside_path + "/escape";
+    EXPECT_NE(lstat(escaped_path.c_str(), &st), 0);
+  }
+
+  // 3. Symlink loop is rejected with MINIJAIL_ERR_MOUNT.
+  {
+    ScopedMinijail j(minijail_new());
+    minijail_namespace_pids(j.get());
+    minijail_run_as_init(j.get());
+    minijail_namespace_user(j.get());
+    minijail_namespace_vfs(j.get());
+    minijail_uidmap(j.get(), uidmap.c_str());
+    minijail_gidmap(j.get(), gidmap.c_str());
+    minijail_namespace_user_disable_setgroups(j.get());
+    minijail_enter_chroot(j.get(), chroot_path.c_str());
+    ASSERT_EQ(
+        minijail_bind(j.get(), src_path.c_str(), "/run/loop_a/escape", 0), 0);
+
+    char* const argv[] = {const_cast<char*>("/bin/true"), nullptr};
+    pid_t pid;
+    ASSERT_EQ(minijail_run_pid_pipes_no_preload(j.get(), argv[0], argv, &pid,
+                                                nullptr, nullptr, nullptr),
+              0);
+    EXPECT_EQ(minijail_wait(j.get()), MINIJAIL_ERR_MOUNT);
+  }
+
+  unlink((chroot_run + "/foo").c_str());
+  unlink((chroot_run + "/bar").c_str());
+  unlink((chroot_run + "/loop_a").c_str());
+  unlink((chroot_run + "/loop_b").c_str());
 }
 
 TEST_F(NamespaceTest, test_enter_ns) {

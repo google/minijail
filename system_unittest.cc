@@ -243,6 +243,48 @@ TEST(setup_mount_destination, create_char_dev) {
   EXPECT_EQ(0, rmdir(child_dev.c_str()));
 }
 
+// Untrusted symlinks anywhere in the destination (and any final-component
+// symlink) must be rejected.
+TEST(setup_mount_destination, reject_symlinks) {
+  TemporaryDir dir;
+  ASSERT_TRUE(dir.is_valid());
+  TemporaryDir outside;
+  ASSERT_TRUE(outside.is_valid());
+  std::string outside_path = outside.path;
+  if (!is_android()) {
+    char* cwd = getcwd(NULL, 0);
+    ASSERT_NE(cwd, nullptr);
+    outside_path = std::string(cwd) + "/" + outside_path;
+    free(cwd);
+  }
+  std::string link_path = dir.path + "/link";
+  ASSERT_EQ(0, symlink(outside_path.c_str(), link_path.c_str()));
+
+  // A symlink at the final component is always rejected.
+  EXPECT_NE(
+      0, setup_mount_destination(kValidDir, link_path.c_str(), -1, -1, true));
+
+  // mkdir_p() permits root-owned directory symlinks (e.g. /var/run); chown
+  // the test symlink to a non-root UID when running as root so intermediate
+  // untrusted symlink rejection is exercised.
+  if (geteuid() == 0 &&
+      lchown(link_path.c_str(), 1, static_cast<gid_t>(-1)) != 0) {
+    int err = errno;
+    EXPECT_EQ(0, unlink(link_path.c_str()));
+    GTEST_SKIP() << "Cannot lchown symlink to non-root UID: " << strerror(err);
+  }
+
+  EXPECT_NE(0, setup_mount_destination(kValidDir, (link_path + "/dir").c_str(),
+                                       -1, -1, true));
+  EXPECT_NE(0, setup_mount_destination(
+                   kValidFile, (link_path + "/file").c_str(), -1, -1, true));
+
+  struct stat st;
+  EXPECT_NE(0, lstat((outside_path + "/dir").c_str(), &st));
+  EXPECT_NE(0, lstat((outside_path + "/file").c_str(), &st));
+  EXPECT_EQ(0, unlink(link_path.c_str()));
+}
+
 TEST(seccomp_actions_available, smoke) {
   seccomp_ret_log_available();
   seccomp_ret_kill_process_available();
