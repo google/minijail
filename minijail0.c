@@ -49,7 +49,12 @@ int main(int argc, char *argv[], char *environ[])
 		 * Target binary is statically linked so we cannot use
 		 * libminijailpreload.so.
 		 */
-		minijail_run_no_preload(j, argv[0], argv);
+		if (envp) {
+			minijail_run_env_pid_pipes_no_preload(
+			    j, argv[0], argv, envp, NULL, NULL, NULL, NULL);
+		} else {
+			minijail_run_no_preload(j, argv[0], argv);
+		}
 	} else if (elftype == ELFDYNAMIC) {
 		/*
 		 * Target binary is dynamically linked so we can
@@ -77,6 +82,7 @@ int main(int argc, char *argv[], char *environ[])
 
 	int ret = minijail_wait(j);
 #if defined(__SANITIZE_ADDRESS__)
+	minijail_free_env(envp);
 	minijail_destroy(j);
 #endif /* __SANITIZE_ADDRESS__ */
 	return ret;

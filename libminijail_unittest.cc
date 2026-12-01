@@ -695,6 +695,64 @@ TEST(Test, minijail_no_clobber_pipe_fd) {
   EXPECT_EQ(minijail_wait(j.get()), 42);
 }
 
+TEST(Test, minijail_run_env_pid_pipes_no_preload) {
+  ScopedMinijail j(minijail_new());
+
+  char* argv[4];
+  argv[0] = const_cast<char*>(kShellPath);
+  argv[1] = "-c";
+  argv[2] = "echo \"${TEST_PARENT+set}|${TEST_VAR}\"";
+  argv[3] = nullptr;
+
+  char* envp[2];
+  envp[0] = "TEST_VAR=test";
+  envp[1] = nullptr;
+
+  // Set a canary env var in the parent that should not be present in the child.
+  ASSERT_EQ(setenv("TEST_PARENT", "test", 1 /*overwrite*/), 0);
+
+  pid_t pid;
+  int child_stdin, child_stdout, child_stderr;
+  int mj_run_ret = minijail_run_env_pid_pipes_no_preload(
+      j.get(), argv[0], argv, envp, &pid, &child_stdin, &child_stdout,
+      &child_stderr);
+  ASSERT_EQ(mj_run_ret, 0);
+  ASSERT_EQ(close(child_stdin), 0);
+  ASSERT_EQ(close(child_stderr), 0);
+
+  char buf[kBufferSize] = {};
+  ssize_t read_ret = read(child_stdout, buf, sizeof(buf) - 1);
+  ASSERT_GT(read_ret, 0);
+  EXPECT_STREQ(buf, "|test\n");
+  ASSERT_EQ(close(child_stdout), 0);
+
+  int status;
+  EXPECT_EQ(waitpid(pid, &status, 0), pid);
+  ASSERT_TRUE(WIFEXITED(status));
+  EXPECT_EQ(WEXITSTATUS(status), 0);
+
+  // An empty environment should clear the parent's environment as well.
+  char* empty_envp[1] = {nullptr};
+  mj_run_ret = minijail_run_env_pid_pipes_no_preload(
+      j.get(), argv[0], argv, empty_envp, &pid, &child_stdin, &child_stdout,
+      &child_stderr);
+  ASSERT_EQ(mj_run_ret, 0);
+  ASSERT_EQ(close(child_stdin), 0);
+  ASSERT_EQ(close(child_stderr), 0);
+
+  memset(buf, 0, sizeof(buf));
+  read_ret = read(child_stdout, buf, sizeof(buf) - 1);
+  ASSERT_GT(read_ret, 0);
+  EXPECT_STREQ(buf, "|\n");
+  ASSERT_EQ(close(child_stdout), 0);
+
+  EXPECT_EQ(waitpid(pid, &status, 0), pid);
+  ASSERT_TRUE(WIFEXITED(status));
+  EXPECT_EQ(WEXITSTATUS(status), 0);
+
+  ASSERT_EQ(unsetenv("TEST_PARENT"), 0);
+}
+
 TEST(Test, minijail_run_env_pid_pipes) {
   // TODO(crbug.com/895875): The preload library interferes with ASan since they
   // both need to use LD_PRELOAD.

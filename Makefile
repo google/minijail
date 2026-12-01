@@ -189,6 +189,8 @@ CXX_BINARY(minijail0_cli_unittest): $(UNITTEST_DEPS) minijail0_cli_unittest.o \
 		minijail0_cli.o elfparse.o
 clean: CLEAN(minijail0_cli_unittest)
 
+TEST(CXX_BINARY(minijail0_cli_unittest)): CC_BINARY(minijail0)
+
 
 CXX_BINARY(config_parser_unittest): CXXFLAGS += $(GTEST_CXXFLAGS)
 CXX_BINARY(config_parser_unittest): LDLIBS += $(UNITTEST_LIBS)

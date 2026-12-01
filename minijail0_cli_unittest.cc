@@ -9,11 +9,14 @@
  * this test, we'd have to pull that struct into a common (internal) header.
  */
 
-#include <cstdio>
-#include <fstream>
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <sys/wait.h>
 #include <unistd.h>
+
+#include <cstdio>
+#include <fstream>
 
 #include <gtest/gtest.h>
 
@@ -791,6 +794,122 @@ TEST_F(CliTest, conf_fs_path) {
       "-c 2", "--config", source_path("test/landlock.conf"), "/bin/sh"};
 
   ASSERT_TRUE(parse_args_(argv));
+}
+
+namespace {
+
+constexpr char kMinijail0Path[] = "./minijail0";
+
+void RunMinijail0(const std::vector<std::string>& args,
+                  std::string* stdout_out,
+                  int* exit_status_out) {
+  std::vector<char*> argv;
+  argv.reserve(args.size() + 2);
+  argv.push_back(const_cast<char*>(kMinijail0Path));
+  for (const std::string& arg : args)
+    argv.push_back(const_cast<char*>(arg.c_str()));
+  argv.push_back(nullptr);
+
+  std::vector<std::string> env_storage;
+  if (environ) {
+    for (char** entry = environ; *entry; ++entry) {
+      std::string kv(*entry);
+      if (kv.rfind("TEST_PARENT=", 0) == 0 || kv.rfind("TEST_VAR=", 0) == 0)
+        continue;
+      env_storage.push_back(std::move(kv));
+    }
+  }
+  env_storage.push_back("TEST_PARENT=parent");
+
+  std::vector<char*> envp;
+  envp.reserve(env_storage.size() + 1);
+  for (std::string& entry : env_storage)
+    envp.push_back(entry.data());
+  envp.push_back(nullptr);
+
+  int pipefd[2];
+  ASSERT_EQ(pipe(pipefd), 0);
+
+  pid_t pid = fork();
+  ASSERT_GE(pid, 0);
+  if (pid == 0) {
+    close(pipefd[0]);
+    if (pipefd[1] != STDOUT_FILENO) {
+      if (dup2(pipefd[1], STDOUT_FILENO) < 0)
+        _exit(126);
+      close(pipefd[1]);
+    }
+
+    execve(kMinijail0Path, argv.data(), envp.data());
+    _exit(127);
+  }
+
+  close(pipefd[1]);
+  ScopedFD read_fd(pipefd[0]);
+  stdout_out->clear();
+  char buf[256];
+  ssize_t n;
+  while ((n = read(read_fd.get(), buf, sizeof(buf))) != 0) {
+    if (n < 0) {
+      if (errno == EINTR)
+        continue;
+      FAIL() << "read() failed with errno " << errno;
+    }
+    stdout_out->append(buf, static_cast<size_t>(n));
+  }
+
+  int status = 0;
+  pid_t wait_ret;
+  do {
+    wait_ret = waitpid(pid, &status, 0);
+  } while (wait_ret < 0 && errno == EINTR);
+  ASSERT_EQ(wait_ret, pid);
+  ASSERT_TRUE(WIFEXITED(status)) << "status=" << status;
+  *exit_status_out = WEXITSTATUS(status);
+}
+
+}  // namespace
+
+TEST_F(CliTest, static_env_reset) {
+  if (access(kMinijail0Path, X_OK) != 0)
+    GTEST_SKIP() << kMinijail0Path << " is not available";
+
+  std::string output;
+  int exit_status = -1;
+  RunMinijail0(
+      {"--no-default-runtime-environment", "-T", "static", "--env-reset", "--",
+       "/bin/sh", "-c", "echo \"${TEST_PARENT+set}|${TEST_VAR}\""},
+      &output, &exit_status);
+  EXPECT_EQ(exit_status, 0);
+  EXPECT_EQ(output, "|\n");
+}
+
+TEST_F(CliTest, static_env_reset_and_add) {
+  if (access(kMinijail0Path, X_OK) != 0)
+    GTEST_SKIP() << kMinijail0Path << " is not available";
+
+  std::string output;
+  int exit_status = -1;
+  RunMinijail0({"--no-default-runtime-environment", "-T", "static",
+                "--env-reset", "--env-add", "TEST_VAR=child", "--", "/bin/sh",
+                "-c", "echo \"${TEST_PARENT+set}|${TEST_VAR}\""},
+               &output, &exit_status);
+  EXPECT_EQ(exit_status, 0);
+  EXPECT_EQ(output, "|child\n");
+}
+
+TEST_F(CliTest, static_env_add) {
+  if (access(kMinijail0Path, X_OK) != 0)
+    GTEST_SKIP() << kMinijail0Path << " is not available";
+
+  std::string output;
+  int exit_status = -1;
+  RunMinijail0({"--no-default-runtime-environment", "-T", "static", "--env-add",
+                "TEST_VAR=child", "--", "/bin/sh", "-c",
+                "echo \"${TEST_PARENT+set}|${TEST_VAR}\""},
+               &output, &exit_status);
+  EXPECT_EQ(exit_status, 0);
+  EXPECT_EQ(output, "set|child\n");
 }
 
 #endif  // !__ANDROID__
