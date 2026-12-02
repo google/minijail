@@ -2211,7 +2211,8 @@ static int resolve_mount_destination(const char *chrootdir, char **path)
 			continue;
 		}
 
-		if (len + 1 + comp_len >= sizeof(resolved))
+		if (len >= sizeof(resolved) - 1 ||
+		    comp_len >= sizeof(resolved) - 1 - len)
 			return -ENAMETOOLONG;
 		resolved[len++] = '/';
 		memcpy(resolved + len, p, comp_len);
@@ -2251,7 +2252,7 @@ static int resolve_mount_destination(const char *chrootdir, char **path)
 		// resolving from the symlink's parent, or from |chrootdir| if
 		// the target is absolute.
 		size_t rem_len = strlen(p);
-		if ((size_t)target_len + rem_len >= sizeof(rest))
+		if (rem_len >= sizeof(rest) - (size_t)target_len)
 			return -ENAMETOOLONG;
 		memmove(rest + target_len, p, rem_len + 1);
 		memcpy(rest, link_target, (size_t)target_len);
