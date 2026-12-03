@@ -2144,18 +2144,41 @@ done:
 	return ret;
 }
 
-// Pops the last component off |path| (of length |*len|), without going
-// back past |limit|. Returns false if already at |limit|.
-static bool pop_path_component(char *path, size_t *len, size_t limit)
+// Pops the last component off |path|. Returns false if the resulting path
+// goes back past |limit|.
+static bool pop_path_component(char *path, size_t limit)
 {
-	if (*len <= limit)
+	char *slash = strrchr(path, '/');
+	if (!slash)
 		return false;
-	while (*len > limit && path[*len - 1] != '/')
-		(*len)--;
-	if (*len > limit)
-		(*len)--;
-	path[*len] = '\0';
-	return true;
+	*slash = '\0';
+	return (size_t)(slash - path) >= limit;
+}
+
+// Reads symlink |path| into a newly allocated NUL-terminated string.
+// Returns 0 on success, or a negative errno on failure.
+static int readlink_alloc(const char *path, off_t size_hint, char **out)
+{
+	size_t buf_size = size_hint > 0 && size_hint < SSIZE_MAX
+			      ? (size_t)size_hint + 1
+			      : 256;
+	for (;;) {
+		attribute_cleanup_str char *buf = malloc(buf_size);
+		if (!buf)
+			return -ENOMEM;
+		ssize_t len = readlink(path, buf, buf_size);
+		if (len < 0)
+			return -errno;
+		if ((size_t)len < buf_size) {
+			buf[len] = '\0';
+			*out = buf;
+			buf = NULL;
+			return 0;
+		}
+		if (buf_size > (size_t)SSIZE_MAX / 2)
+			return -ENAMETOOLONG;
+		buf_size *= 2;
+	}
 }
 
 // Resolves symlinks in |*path| under |chrootdir| one component at a time,
@@ -2169,56 +2192,36 @@ static int resolve_mount_destination(const char *chrootdir, char **path)
 	bool untrusted_dir = false;
 	uid_t trusted_uid = geteuid();
 	struct stat st;
-	char resolved[PATH_MAX];
-	char rest[PATH_MAX];
-	char link_target[PATH_MAX];
 	size_t root_len = chrootdir ? strlen(chrootdir) : 0;
-	size_t path_len = strlen(*path);
-	size_t len;
-	char *p;
 
 	while (root_len > 0 && chrootdir[root_len - 1] == '/')
 		root_len--;
-	if (path_len < root_len ||
-	    (root_len > 0 &&
-	     (strncmp(*path, chrootdir, root_len) != 0 ||
-	      ((*path)[root_len] != '\0' && (*path)[root_len] != '/'))))
+	if (root_len > 0 &&
+	    (strncmp(*path, chrootdir, root_len) != 0 ||
+	     ((*path)[root_len] != '\0' && (*path)[root_len] != '/')))
 		return -EINVAL;
-	if (root_len >= sizeof(resolved) || path_len - root_len >= sizeof(rest))
-		return -ENAMETOOLONG;
-	memcpy(resolved, *path, root_len);
-	len = root_len;
-	resolved[len] = '\0';
-	memcpy(rest, *path + root_len, path_len - root_len + 1);
 
-	p = rest;
-	while (*p) {
-		if (*p == '/') {
-			p++;
-			continue;
-		}
-		char *end = strchrnul(p, '/');
-		size_t comp_len = end - p;
+	attribute_cleanup_str char *resolved = strndup(*path, root_len);
+	attribute_cleanup_str char *rest = strdup(*path + root_len);
+	if (!resolved || !rest)
+		return -ENOMEM;
 
-		if (comp_len == 1 && p[0] == '.') {
-			p = end;
+	char *p = rest;
+	char *comp;
+	while ((comp = tokenize(&p, "/")) != NULL) {
+		if (comp[0] == '\0' || streq(comp, "."))
 			continue;
-		}
-		if (comp_len == 2 && p[0] == '.' && p[1] == '.') {
-			if (!pop_path_component(resolved, &len, root_len))
+		if (streq(comp, "..")) {
+			if (!pop_path_component(resolved, root_len))
 				return -EACCES;
-			p = end;
 			continue;
 		}
 
-		if (len >= sizeof(resolved) - 1 ||
-		    comp_len >= sizeof(resolved) - 1 - len)
-			return -ENAMETOOLONG;
-		resolved[len++] = '/';
-		memcpy(resolved + len, p, comp_len);
-		len += comp_len;
-		resolved[len] = '\0';
-		p = end;
+		char *next = path_join(resolved, comp);
+		if (!next)
+			return -ENOMEM;
+		free(resolved);
+		resolved = next;
 
 		if (lstat(resolved, &st) < 0) {
 			if (errno != ENOENT)
@@ -2240,40 +2243,43 @@ static int resolve_mount_destination(const char *chrootdir, char **path)
 
 		if (symlink_loop_limit-- <= 0)
 			return -ELOOP;
-		ssize_t target_len =
-		    readlink(resolved, link_target, sizeof(link_target));
-		if (target_len < 0)
-			return -errno;
-		if ((size_t)target_len >= sizeof(link_target))
-			return -ENAMETOOLONG;
-		link_target[target_len] = '\0';
+		attribute_cleanup_str char *link_target = NULL;
+		int rc = readlink_alloc(resolved, st.st_size, &link_target);
+		if (rc < 0)
+			return rc;
 
 		// Replace the symlink component with its target and keep
 		// resolving from the symlink's parent, or from |chrootdir| if
 		// the target is absolute.
-		size_t rem_len = strlen(p);
-		if (rem_len >= sizeof(rest) - (size_t)target_len)
-			return -ENAMETOOLONG;
-		memmove(rest + target_len, p, rem_len + 1);
-		memcpy(rest, link_target, (size_t)target_len);
+		char *new_rest;
+		if (p && *p) {
+			new_rest = path_join(link_target, p);
+			if (!new_rest)
+				return -ENOMEM;
+		} else {
+			new_rest = link_target;
+			link_target = NULL;
+		}
+		free(rest);
+		rest = new_rest;
 		p = rest;
-		if (rest[0] == '/')
-			len = root_len;
-		else
-			pop_path_component(resolved, &len, root_len);
-		resolved[len] = '\0';
+		if (rest[0] == '/') {
+			resolved[root_len] = '\0';
+		} else if (!pop_path_component(resolved, root_len)) {
+			return -EACCES;
+		}
 	}
 
-	if (len == 0) {
-		resolved[0] = '/';
-		resolved[1] = '\0';
+	if (resolved[0] == '\0') {
+		free(resolved);
+		resolved = strdup("/");
+		if (!resolved)
+			return -ENOMEM;
 	}
 
-	char *new_path = strdup(resolved);
-	if (!new_path)
-		return -ENOMEM;
 	free(*path);
-	*path = new_path;
+	*path = resolved;
+	resolved = NULL;
 	return 0;
 }
 

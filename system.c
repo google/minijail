@@ -389,7 +389,7 @@ static int mkdir_one(const char *dir, mode_t mode, bool allow_root_symlink)
 		return 0;
 	if (errno != EEXIST) {
 		int rc = errno;
-		pwarn("mkdir(%s, 0%o) failed", dir, mode);
+		pwarn("mkdir(%s, %#o) failed", dir, mode);
 		return -rc;
 	}
 	struct stat st;
