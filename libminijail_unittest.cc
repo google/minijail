@@ -1702,6 +1702,112 @@ TEST_F(NamespaceTest, test_bind_mount_intermediate_symlink_dest) {
   unlink((chroot_run + "/loop_b").c_str());
 }
 
+// Removing a bind-mount source after minijail_bind() when the destination
+// already exists must fail mount setup instead of returning 0 from mount_one().
+TEST_F(NamespaceTest, test_bind_mount_missing_src_existing_dest) {
+  if (!userns_supported_ || running_with_asan())
+    GTEST_SKIP();
+
+  TemporaryDir base_dir;
+  ASSERT_TRUE(base_dir.is_valid());
+  TemporaryDir chroot_dir;
+  ASSERT_TRUE(chroot_dir.is_valid());
+
+  std::string cwd;
+  if (!is_android()) {
+    char* cwd_buf = getcwd(NULL, 0);
+    ASSERT_NE(cwd_buf, nullptr);
+    cwd = std::string(cwd_buf) + "/";
+    free(cwd_buf);
+  }
+  std::string src_path = cwd + base_dir.path + "/src";
+  std::string chroot_path = cwd + chroot_dir.path;
+  std::string dest_path = chroot_path + "/dest";
+  ASSERT_EQ(mkdir(src_path.c_str(), 0700), 0);
+  ASSERT_EQ(mkdir(dest_path.c_str(), 0755), 0);
+
+  std::string uidmap = "0 " + std::to_string(getuid()) + " 1";
+  std::string gidmap = "0 " + std::to_string(getgid()) + " 1";
+
+  ScopedMinijail j(minijail_new());
+  minijail_namespace_pids(j.get());
+  minijail_run_as_init(j.get());
+  minijail_namespace_user(j.get());
+  minijail_namespace_vfs(j.get());
+  minijail_uidmap(j.get(), uidmap.c_str());
+  minijail_gidmap(j.get(), gidmap.c_str());
+  minijail_namespace_user_disable_setgroups(j.get());
+  minijail_enter_chroot(j.get(), chroot_path.c_str());
+  ASSERT_EQ(minijail_bind(j.get(), src_path.c_str(), "/dest", 0), 0);
+
+  ASSERT_EQ(rmdir(src_path.c_str()), 0);
+
+  char* const argv[] = {const_cast<char*>("/bin/true"), nullptr};
+  pid_t pid;
+  ASSERT_EQ(minijail_run_pid_pipes_no_preload(j.get(), argv[0], argv, &pid,
+                                              nullptr, nullptr, nullptr),
+            0);
+  EXPECT_EQ(minijail_wait(j.get()), MINIJAIL_ERR_MOUNT);
+
+  rmdir(dest_path.c_str());
+}
+
+// Replacing a bind-mount source with a symlink after minijail_bind() must fail
+// mount setup when bind-mount symlink blocking is enabled.
+TEST_F(NamespaceTest, test_bind_mount_symlink_src_after_bind) {
+  if (!userns_supported_ || running_with_asan() ||
+      !block_symlinks_in_bindmount_paths())
+    GTEST_SKIP();
+
+  TemporaryDir base_dir;
+  ASSERT_TRUE(base_dir.is_valid());
+  TemporaryDir chroot_dir;
+  ASSERT_TRUE(chroot_dir.is_valid());
+
+  std::string cwd;
+  if (!is_android()) {
+    char* cwd_buf = getcwd(NULL, 0);
+    ASSERT_NE(cwd_buf, nullptr);
+    cwd = std::string(cwd_buf) + "/";
+    free(cwd_buf);
+  }
+  std::string real_src_path = cwd + base_dir.path + "/real_src";
+  std::string src_path = cwd + base_dir.path + "/src";
+  std::string chroot_path = cwd + chroot_dir.path;
+  std::string dest_path = chroot_path + "/dest";
+  ASSERT_EQ(mkdir(real_src_path.c_str(), 0700), 0);
+  ASSERT_EQ(mkdir(src_path.c_str(), 0700), 0);
+  ASSERT_EQ(mkdir(dest_path.c_str(), 0755), 0);
+
+  std::string uidmap = "0 " + std::to_string(getuid()) + " 1";
+  std::string gidmap = "0 " + std::to_string(getgid()) + " 1";
+
+  ScopedMinijail j(minijail_new());
+  minijail_namespace_pids(j.get());
+  minijail_run_as_init(j.get());
+  minijail_namespace_user(j.get());
+  minijail_namespace_vfs(j.get());
+  minijail_uidmap(j.get(), uidmap.c_str());
+  minijail_gidmap(j.get(), gidmap.c_str());
+  minijail_namespace_user_disable_setgroups(j.get());
+  minijail_enter_chroot(j.get(), chroot_path.c_str());
+  ASSERT_EQ(minijail_bind(j.get(), src_path.c_str(), "/dest", 0), 0);
+
+  ASSERT_EQ(rmdir(src_path.c_str()), 0);
+  ASSERT_EQ(symlink(real_src_path.c_str(), src_path.c_str()), 0);
+
+  char* const argv[] = {const_cast<char*>("/bin/true"), nullptr};
+  pid_t pid;
+  ASSERT_EQ(minijail_run_pid_pipes_no_preload(j.get(), argv[0], argv, &pid,
+                                              nullptr, nullptr, nullptr),
+            0);
+  EXPECT_EQ(minijail_wait(j.get()), MINIJAIL_ERR_MOUNT);
+
+  unlink(src_path.c_str());
+  rmdir(real_src_path.c_str());
+  rmdir(dest_path.c_str());
+}
+
 TEST_F(NamespaceTest, test_enter_ns) {
   char uidmap[kBufferSize], gidmap[kBufferSize];
 

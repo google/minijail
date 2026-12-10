@@ -2348,7 +2348,8 @@ static int mount_one(const struct minijail *j, struct mountpoint *m,
 		 * Grab the mount flags of the source. These are used to figure
 		 * out whether the bind mount needs to be remounted read-only.
 		 */
-		if (get_mount_flags(m->src, &original_mnt_flags)) {
+		ret = get_mount_flags(m->src, &original_mnt_flags);
+		if (ret) {
 			warn("cannot get mount flags for '%s'", m->src);
 			goto error;
 		}
@@ -2378,6 +2379,7 @@ static int mount_one(const struct minijail *j, struct mountpoint *m,
 	 */
 	if (has_bind_flag && !has_remount_flag && !is_valid_bind_path(m->src)) {
 		warn("src '%s' is not a valid bind mount path", m->src);
+		ret = -ELOOP;
 		goto error;
 	}
 
