@@ -413,9 +413,9 @@ static int setup_fs_rules_fd(struct minijail *j)
 	return 0;
 }
 
-/* Adds a rule for a given path to apply once minijail is entered. */
-static int add_fs_restriction_path(struct minijail *j, const char *path,
-				   uint64_t landlock_flags)
+/* Appends a rule for a given path without initializing the Landlock fd. */
+static int append_fs_restriction_path(struct minijail *j, const char *path,
+				      uint64_t landlock_flags)
 {
 	struct fs_rule *r = calloc(1, sizeof(*r));
 	if (!r)
@@ -435,6 +435,19 @@ static int add_fs_restriction_path(struct minijail *j, const char *path,
 		j->fs_rules_tail = r;
 	}
 
+	j->fs_rules_count++;
+	return 0;
+}
+
+/* Adds a rule for a given path to apply once minijail is entered. */
+static int add_fs_restriction_path(struct minijail *j, const char *path,
+				   uint64_t landlock_flags)
+{
+	bool first_rule = (j->fs_rules_count == 0);
+	int ret = append_fs_restriction_path(j, path, landlock_flags);
+	if (ret)
+		return ret;
+
 	/*
 	 * If this is our first rule, set up the rules FD early for API users.
 	 *
@@ -446,10 +459,9 @@ static int add_fs_restriction_path(struct minijail *j, const char *path,
 	 * minijail_enter(), that's this process. For minijail_run_internal(),
 	 * that's the child process.
 	 */
-	if (j->fs_rules_count == 0)
+	if (first_rule)
 		setup_fs_rules_fd(j);
 
-	j->fs_rules_count++;
 	return 0;
 }
 
@@ -1767,7 +1779,12 @@ int minijail_unmarshal(struct minijail *j, char *serialized, size_t length)
 	j->hooks_tail = NULL;
 	j->fs_rules_head = NULL;
 	j->fs_rules_tail = NULL;
+	j->fs_rules_fd = -1;
 	j->effective_landlock_abi = -1;
+
+	if (j->rlimit_count > MAX_RLIMITS ||
+	    j->preserved_fd_count > MAX_PRESERVED_FDS)
+		goto clear_pointers;
 
 	if (j->user) { /* stale pointer */
 		char *user = consumestr(&serialized, &length);
@@ -1910,7 +1927,7 @@ int minijail_unmarshal(struct minijail *j, char *serialized, size_t length)
 		       sizeof(landlock_flags));
 		if (!landlock_flags)
 			goto bad_fs_rules;
-		if (add_fs_restriction_path(j, path, landlock_flags))
+		if (append_fs_restriction_path(j, path, landlock_flags))
 			goto bad_fs_rules;
 	}
 	/* Unmarshal fs_rules_fd. */
@@ -1974,7 +1991,10 @@ clear_pointers:
 	j->filter_prog = NULL;
 	j->mounts_count = 0;
 	j->cgroup_count = 0;
+	j->rlimit_count = 0;
+	j->preserved_fd_count = 0;
 	j->fs_rules_count = 0;
+	j->fs_rules_fd = -1;
 	j->seccomp_policy_path = NULL;
 out:
 	return ret;

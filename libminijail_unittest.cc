@@ -281,6 +281,101 @@ TEST_F(MarshalTest, zero_fs_rules_fd) {
   EXPECT_EQ(0, minijail_unmarshal(j_, buf_, size_));
 }
 
+namespace {
+
+size_t FindUniqueCountOffset(const char* b0, const char* b1, const char* b2,
+                             size_t len) {
+  size_t found_offset = len;
+  size_t matches = 0;
+  for (size_t off = 0; off + sizeof(size_t) <= len; off += sizeof(size_t)) {
+    size_t v0, v1, v2;
+    memcpy(&v0, b0 + off, sizeof(size_t));
+    memcpy(&v1, b1 + off, sizeof(size_t));
+    memcpy(&v2, b2 + off, sizeof(size_t));
+    if (v0 == 0 && v1 == 1 && v2 == 2) {
+      found_offset = off;
+      ++matches;
+    }
+  }
+  EXPECT_EQ(1U, matches);
+  return found_offset;
+}
+
+int CountOpenFds() {
+  DIR* dir = opendir("/proc/self/fd");
+  if (!dir)
+    return -1;
+  int count = 0;
+  while (readdir(dir) != nullptr)
+    ++count;
+  closedir(dir);
+  return count;
+}
+
+}  // namespace
+
+TEST_F(MarshalTest, rlimit_count_bounds) {
+  char b1[sizeof(buf_)];
+  char b2[sizeof(buf_)];
+  ASSERT_EQ(0, minijail_marshal(m_, buf_, sizeof(buf_)));
+  ASSERT_EQ(0, minijail_rlimit(m_, RLIMIT_NOFILE, 1024, 1024));
+  ASSERT_EQ(size_, minijail_size(m_));
+  ASSERT_EQ(0, minijail_marshal(m_, b1, sizeof(b1)));
+  ASSERT_EQ(0, minijail_rlimit(m_, RLIMIT_CPU, 60, 60));
+  ASSERT_EQ(size_, minijail_size(m_));
+  ASSERT_EQ(0, minijail_marshal(m_, b2, sizeof(b2)));
+
+  size_t off = FindUniqueCountOffset(buf_, b1, b2, size_);
+  ASSERT_LT(off, size_);
+
+  const size_t max_rlimits = 32;
+  memcpy(buf_ + off, &max_rlimits, sizeof(max_rlimits));
+  const ScopedMinijail ok_jail(minijail_new());
+  EXPECT_EQ(0, minijail_unmarshal(ok_jail.get(), buf_, size_));
+
+  const size_t too_many = max_rlimits + 1;
+  memcpy(buf_ + off, &too_many, sizeof(too_many));
+  EXPECT_EQ(-EINVAL, minijail_unmarshal(j_, buf_, size_));
+}
+
+TEST_F(MarshalTest, preserved_fd_count_bounds) {
+  char b1[sizeof(buf_)];
+  char b2[sizeof(buf_)];
+  ASSERT_EQ(0, minijail_marshal(m_, buf_, sizeof(buf_)));
+  ASSERT_EQ(0, minijail_preserve_fd(m_, 0, 0));
+  ASSERT_EQ(size_, minijail_size(m_));
+  ASSERT_EQ(0, minijail_marshal(m_, b1, sizeof(b1)));
+  ASSERT_EQ(0, minijail_preserve_fd(m_, 1, 1));
+  ASSERT_EQ(size_, minijail_size(m_));
+  ASSERT_EQ(0, minijail_marshal(m_, b2, sizeof(b2)));
+
+  size_t off = FindUniqueCountOffset(buf_, b1, b2, size_);
+  ASSERT_LT(off, size_);
+
+  const size_t max_preserved_fds = 256;
+  memcpy(buf_ + off, &max_preserved_fds, sizeof(max_preserved_fds));
+  const ScopedMinijail ok_jail(minijail_new());
+  EXPECT_EQ(0, minijail_unmarshal(ok_jail.get(), buf_, size_));
+
+  const size_t too_many = max_preserved_fds + 1;
+  memcpy(buf_ + off, &too_many, sizeof(too_many));
+  EXPECT_EQ(-EINVAL, minijail_unmarshal(j_, buf_, size_));
+}
+
+TEST_F(MarshalTest, fs_rules_does_not_leak_fd) {
+  if (!minijail_is_fs_restriction_available())
+    GTEST_SKIP();
+  ASSERT_EQ(1, minijail_add_fs_restriction_ro(m_, "/var"));
+  size_ = minijail_size(m_);
+  ASSERT_LE(size_, sizeof(buf_));
+  ASSERT_EQ(0, minijail_marshal(m_, buf_, sizeof(buf_)));
+
+  int fds_before = CountOpenFds();
+  ASSERT_GT(fds_before, 0);
+  ASSERT_EQ(0, minijail_unmarshal(j_, buf_, size_));
+  EXPECT_EQ(fds_before, CountOpenFds());
+}
+
 TEST(KillTest, running_process) {
   const ScopedMinijail j(minijail_new());
   char* const argv[] = {"sh", "-c", "sleep 1000", nullptr};
