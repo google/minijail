@@ -19,6 +19,6 @@ New in this release:
 ```
 
 * Push the tag:
-`minijail$ git push aosp linux-v<N+1>`
+`minijail$ git push cros linux-v<N+1>`
 
 We will tag a new release ~monthly at the beginning of the month.
